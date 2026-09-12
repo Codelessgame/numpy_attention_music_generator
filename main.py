@@ -1,259 +1,277 @@
 import numpy as np
 import pretty_midi
 from abc import ABC, abstractmethod
-   
 import pandas as pd
 import os
-
-learning_rate = 0.01
+import argparse
+import time
 
 def Softmax(x):
     max_x = np.max(x, axis=1, keepdims=True)
     exps = np.exp(x - max_x)
     sum_exps = np.sum(exps, axis=1, keepdims=True)
-    probabilities = exps / sum_exps
+    probabilities = exps / np.maximum(sum_exps, 1e-12)
     return probabilities
 
 def Relu(x):
-    x = np.max(0,x)
-    return x
+    return np.maximum(0.0, x)
 
 def derivative_RELu(x):
     return (x > 0).astype(float)
 
 
-class Layer():
+class Adam:
+    """Adaptive Moment Estimation (Adam) optimizer for NumPy layers."""
+    def __init__(self, lr=0.001, beta1=0.9, beta2=0.999, eps=1e-8):
+        self.lr = lr
+        self.beta1 = beta1
+        self.beta2 = beta2
+        self.eps = eps
+        self.m = {}
+        self.v = {}
+        self.t = 0
+
+    def step(self, param, grad, name):
+        if name not in self.m:
+            self.m[name] = np.zeros_like(param)
+            self.v[name] = np.zeros_like(param)
+        self.t += 1
+        # Gradient clipping to prevent numerical instability
+        grad_clipped = np.clip(grad, -5.0, 5.0)
+        self.m[name] = self.beta1 * self.m[name] + (1.0 - self.beta1) * grad_clipped
+        self.v[name] = self.beta2 * self.v[name] + (1.0 - self.beta2) * (grad_clipped ** 2)
+
+        m_hat = self.m[name] / (1.0 - self.beta1 ** self.t)
+        v_hat = self.v[name] / (1.0 - self.beta2 ** self.t)
+
+        param -= self.lr * m_hat / (np.sqrt(v_hat) + self.eps)
+        return param
+
+
+class Layer(ABC):
     def __init__(self):
         pass
+
     @abstractmethod
-    def forward(self, input) -> np.array:
-        # should output the modified input 
+    def forward(self, input) -> np.ndarray:
         pass
-    
+
     @abstractmethod
-    def backward(self, later_layer_d) -> np.array:
-        # should return the previous layer gradient
+    def backward(self, later_layer_d) -> np.ndarray:
         pass
+
 
 class Relu_layer(Layer):
     def __init__(self, input_dim_size, output_size):
-        self.weights = np.random.rand(input_dim_size, output_size)*0.01
-        self.bias = np.random.rand(1,output_size)*0.01
+        # He normal initialization
+        std = np.sqrt(2.0 / input_dim_size)
+        self.weights = np.random.randn(input_dim_size, output_size) * std
+        self.bias = np.zeros((1, output_size))
 
-    def forward(self, input) -> np.array:
+    def forward(self, input) -> np.ndarray:
         self.input = input
-        self.z = input @ self.weights +self.bias
+        self.z = input @ self.weights + self.bias
         self.output = Relu(self.z)
         return self.output
-    
-    def backward(self, later_layer_d) -> np.array:
-        # should return the previous layer gradient
-        dZ = later_layer_d @ derivative_RELu(self.z)
-        dW = self.input.T @ dZ
-        db = np.sum(dZ, axis=0, keepdims=True)
-        dX = dZ @ self.weights.T
 
-        self.weights -= learning_rate*dW
-        self.bias -= learning_rate*db
+    def backward(self, later_layer_d) -> np.ndarray:
+        # Fixed: element-wise multiplication
+        dZ = later_layer_d * derivative_RELu(self.z)
+        self.dW = self.input.T @ dZ
+        self.db = np.sum(dZ, axis=0, keepdims=True)
+        dX = dZ @ self.weights.T
         return dX
 
-# Assuming Layer is a base class defined elsewhere
+    def update_params(self, optimizer, prefix="relu"):
+        self.weights = optimizer.step(self.weights, self.dW, f"{prefix}_w")
+        self.bias = optimizer.step(self.bias, self.db, f"{prefix}_b")
+
+
 class Leaky_Relu_layer(Layer): 
     def __init__(self, input_dim_size, output_size, alpha=0.01):
-        self.weights = np.random.rand(input_dim_size, output_size) * 0.01
-        self.bias = np.random.rand(1, output_size) * 0.01
-        self.alpha = alpha # The "leak" multiplier for negative values
+        # He initialization for Leaky ReLU
+        std = np.sqrt(2.0 / (input_dim_size * (1.0 + alpha**2)))
+        self.weights = np.random.randn(input_dim_size, output_size) * std
+        self.bias = np.zeros((1, output_size))
+        self.alpha = alpha
 
-    def forward(self, input) -> np.array:
+    def forward(self, input) -> np.ndarray:
         self.input = input
         self.z = self.input @ self.weights + self.bias
-        
-        # Leaky ReLU Activation
-        # np.where(condition, true_value, false_value)
         self.output = np.where(self.z > 0, self.z, self.z * self.alpha)
         return self.output
 
-    def backward(self, later_layer_d) -> np.array:
-        # 1. Derivative of Leaky ReLU: 1 if z > 0, else alpha
-        d_leaky_relu = np.where(self.z > 0, 1, self.alpha)
-        
-        # 2. Backpropagate through activation 
-        # CRITICAL FIX: This MUST be element-wise multiplication (*), not matrix multiplication (@)
+    def backward(self, later_layer_d) -> np.ndarray:
+        d_leaky_relu = np.where(self.z > 0, 1.0, self.alpha)
         dZ = later_layer_d * d_leaky_relu 
-        
-        # 3. Calculate gradients
-        dW = self.input.T @ dZ
-        db = np.sum(dZ, axis=0, keepdims=True)        
-        
-        self.weights -= learning_rate*dW
-        self.bias -= learning_rate*db
-        # 4. Gradient to pass to the previous layer
+        self.dW = self.input.T @ dZ
+        self.db = np.sum(dZ, axis=0, keepdims=True)
         dX = dZ @ self.weights.T
         return dX
 
+    def update_params(self, optimizer, prefix="leaky"):
+        self.weights = optimizer.step(self.weights, self.dW, f"{prefix}_w")
+        self.bias = optimizer.step(self.bias, self.db, f"{prefix}_b")
+
+
 class Attention(Layer):
     def __init__(self, input_dim, embedded_word_vector_dimension):
-        # We need input_dim and output_dim to initialize weight matrices properly
-        self.W_query = np.random.randn(input_dim, embedded_word_vector_dimension) * 0.01
-        self.W_key = np.random.randn(input_dim, embedded_word_vector_dimension) * 0.01
-        self.W_value = np.random.randn(input_dim, embedded_word_vector_dimension) * 0.01
-    
+        self.scale = 1.0 / np.sqrt(embedded_word_vector_dimension)
+        std = np.sqrt(2.0 / (input_dim + embedded_word_vector_dimension))
+        self.W_query = np.random.randn(input_dim, embedded_word_vector_dimension) * std
+        self.W_key = np.random.randn(input_dim, embedded_word_vector_dimension) * std
+        self.W_value = np.random.randn(input_dim, embedded_word_vector_dimension) * std
 
     def forward(self, input):
         self.X = input
         self.Q = np.dot(input, self.W_query)
         self.K = np.dot(input, self.W_key)
         self.V = np.dot(input, self.W_value)
-        
-        
-        # Calculate raw attention scores
-        self.scores = np.dot(self.Q, self.K.T)
-        
-        # --- THE CAUSAL MASK FOR MUSIC GENERATION ---
+
+        # Scaled raw attention scores
+        self.scores = np.dot(self.Q, self.K.T) * self.scale
+
+        # Causal mask for music generation
         seq_length = self.scores.shape[0]
-        # Create a matrix of -infinity above the diagonal
         mask = np.triu(np.full((seq_length, seq_length), -np.inf), k=1)
-        # Add the mask to the scores (so future notes become -infinity)
         self.scores = self.scores + mask
-        # --------------------------------------------
+
         self.attention_weights = Softmax(self.scores)
         attention_output = np.dot(self.attention_weights, self.V)
         return attention_output
-    
 
     def backward(self, d_out):
         dV = np.dot(self.attention_weights.T, d_out)
-        # the last layer derivative
         dA = np.dot(d_out, self.V.T)
-        
+
         dS = self.attention_weights * (dA - np.sum(self.attention_weights * dA, axis=-1, keepdims=True))
+        dS = dS * self.scale
 
         dQ = np.dot(dS, self.K)
-        dK = np.dot(dS, self.Q)
+        # CRITICAL FIX: dS.T is mathematically required for dK (transpose of scores = Q @ K.T)
+        dK = np.dot(dS.T, self.Q)
 
-        dW_query = np.dot(self.X.T, dQ)
-        dW_key = np.dot(self.X.T, dK)
-        dW_value = np.dot(self.X.T, dV)
-    
-        self.W_key  -=learning_rate*dW_key
-        self.W_query -=learning_rate*dW_query
-        self.W_value -=learning_rate*dW_value
+        self.dW_query = np.dot(self.X.T, dQ)
+        self.dW_key = np.dot(self.X.T, dK)
+        self.dW_value = np.dot(self.X.T, dV)
 
-        #gradient for earlier level
         dX = np.dot(dQ, self.W_query.T) + np.dot(dK, self.W_key.T) + np.dot(dV, self.W_value.T)
         return dX
 
-
+    def update_params(self, optimizer, prefix="l1"):
+        self.W_query = optimizer.step(self.W_query, self.dW_query, f"{prefix}_Wq")
+        self.W_key = optimizer.step(self.W_key, self.dW_key, f"{prefix}_Wk")
+        self.W_value = optimizer.step(self.W_value, self.dW_value, f"{prefix}_Wv")
 
 
 def create_training_dataset(midi_paths, sequence_length=50, sampling_frequency=10):
     all_X = []
     all_Y = []
-    
+
     print(f"Processing {len(midi_paths)} MIDI files into training chunks...")
-    
+
     for i, path in enumerate(midi_paths):
         try:
-            # 1. Load the MIDI file
             midi_data = pretty_midi.PrettyMIDI(path)
-            
-            # 2. Get the piano roll
             piano_roll = midi_data.get_piano_roll(fs=sampling_frequency)
-            
-            # 3. Transpose to [Time steps, 128 notes] and convert to binary
             sequence_matrix = (piano_roll.T > 0).astype(float)
-            
-            # If the song is shorter than our sequence length, skip it
+
             if len(sequence_matrix) <= sequence_length + 1:
                 continue
-            
-            # 4. Slice the song into overlapping windows
+
             for j in range(0, len(sequence_matrix) - sequence_length - 1, 5):
                 chunk_X = sequence_matrix[j : j + sequence_length]
                 chunk_Y = sequence_matrix[j + 1 : j + sequence_length + 1]
-                
+
                 all_X.append(chunk_X)
                 all_Y.append(chunk_Y)
-            
-            # Print a progress update every 10 songs
-            if (i + 1) % 10 == 0:
+
+            if (i + 1) % 5 == 0 or (i + 1) == len(midi_paths):
                 print(f"Processed {i + 1}/{len(midi_paths)} songs...")
-                
+
         except Exception as e:
-            # If a file is corrupted, print a warning and just move to the next one
             print(f"Warning: Skipped {path} due to error: {e}")
             continue
-            
-    # 5. Convert the massive lists into NumPy arrays for your model
+
     final_X = np.array(all_X)
     final_Y = np.array(all_Y)
-    
+
     print(f"\nDataset complete!")
     print(f"Total training sequences (X shape): {final_X.shape}")
     print(f"Total target sequences (Y shape): {final_Y.shape}")
-    
+
     return final_X, final_Y
 
 
-
 class Model():
-    def __init__(self):
-        # Input is now 128 (MIDI notes). Let's embed it to a hidden size of 64
+    def __init__(self, lr=0.001):
         self.l1 = Attention(128, 64) 
         self.l2 = Leaky_Relu_layer(64, 128)
         self.l3 = Leaky_Relu_layer(128, 128)
-        # The final layer MUST output 128 to match the keys on the piano roll
         self.l4 = Leaky_Relu_layer(128, 128)
+        self.optimizer = Adam(lr=lr)
 
     def forward(self, input):
         l1_out = self.l1.forward(input)
         l2_out = self.l2.forward(l1_out)
         l3_out = self.l3.forward(l2_out)
         l4_out = self.l4.forward(l3_out)
-    
         return l4_out
-    
-    def backprop(self, loss):
-        l4_out = self.l4.backward(loss)
+
+    def backprop(self, d_loss):
+        l4_out = self.l4.backward(d_loss)
         l3_out = self.l3.backward(l4_out)
         l2_out = self.l2.backward(l3_out)
         self.l1.backward(l2_out)
-    
+
+        # Update layer parameters via Adam optimizer
+        self.l4.update_params(self.optimizer, "l4")
+        self.l3.update_params(self.optimizer, "l3")
+        self.l2.update_params(self.optimizer, "l2")
+        self.l1.update_params(self.optimizer, "l1")
+
     def calculate_loss(self, prediction, answer):
         loss = np.mean((prediction - answer)**2)
-        # Added the standard * 2 for the MSE derivative
-        d_loss = 2 * (prediction - answer) / answer.size 
+        # Gradient normalized by sequence length
+        d_loss = 2.0 * (prediction - answer) / prediction.shape[0]
         return loss, d_loss
-        
-    
-    def train(self, num_epoch, x_train, y_train):
+
+    def train(self, num_epoch, x_train, y_train, save_path="music_model_weights.npz"):
         epoch_loss = np.zeros(num_epoch)
-        
+        n_samples = x_train.shape[0]
+
+        print(f"\nStarting training loop for {num_epoch} epochs on {n_samples} sequences...")
+        print(f"Optimizer: Adam (lr={self.optimizer.lr}) | Save path: '{save_path}'")
+        print("Press Ctrl+C at any time to stop early and save weights.\n")
+
         try:
-            for i in range(num_epoch):    
-                for n in range(x_train.shape[0]):
-                    prediction = self.forward(x_train[n])
-                    loss, d_loss = self.calculate_loss(prediction, y_train[n])
+            for i in range(num_epoch):
+                start_time = time.time()
+                # Shuffle data each epoch for better generalization
+                indices = np.random.permutation(n_samples)
+
+                for step, idx in enumerate(indices):
+                    prediction = self.forward(x_train[idx])
+                    loss, d_loss = self.calculate_loss(prediction, y_train[idx])
                     self.backprop(d_loss)
                     epoch_loss[i] += loss
-                
-                # Fixed the print statement to use [i]
-                if i % 10 == 0:
-                    print(f"Epoch {i} | Loss: {epoch_loss[i] / x_train.shape[0]:.6f}")
-                    
+
+                    if (step + 1) % 500 == 0 or (step + 1) == n_samples:
+                        avg_so_far = epoch_loss[i] / (step + 1)
+                        print(f"  Epoch {i+1}/{num_epoch} | Step {step+1}/{n_samples} | Running Loss: {avg_so_far:.6f}", end="\r")
+
+                elapsed = time.time() - start_time
+                avg_loss = epoch_loss[i] / n_samples
+                print(f"Epoch {i+1:2d}/{num_epoch} | Loss: {avg_loss:.6f} | Time: {elapsed:.2f}s" + " " * 20)
+
         except KeyboardInterrupt:
-            # This catches the Ctrl+C command
-            print("\nTraining forcefully interrupted by user (Ctrl+C).")
-            
+            print("\nTraining interrupted by user (Ctrl+C).")
+
         finally:
-            # The 'finally' block ensures this runs no matter what—whether 
-            # the loop finishes all epochs, or if you hit Ctrl+C!
-            self.save_weights()
-    
+            self.save_weights(save_path)
 
     def save_weights(self, filename="music_model_weights.npz"):
         print(f"\nSaving model weights to '{filename}'...")
-        # Pack all the weights and biases into a single compressed dictionary
         np.savez(filename,
                  l1_Wq=self.l1.W_query, l1_Wk=self.l1.W_key, l1_Wv=self.l1.W_value,
                  l2_w=self.l2.weights,  l2_b=self.l2.bias,
@@ -276,45 +294,46 @@ class Model():
             self.l4.bias    = data['l4_b']
             print("Weights loaded successfully!")
         except FileNotFoundError:
-            print(f"File {filename} not found. Starting with random weights.")
-        
-
-         
-
-# 1. Define the base directory where the CSV and the year folders live
-base_dir = "maestro_midi_data/maestro-v3.0.0"
-csv_path = os.path.join(base_dir, "maestro-v3.0.0.csv")
-
-# 2. Read the CSV
-print("Reading CSV metadata...")
-df = pd.read_csv(csv_path)
-
-# 3. Create the list of actual file paths by combining the base_dir with the CSV column
-midi_paths = []
-for relative_path in df['midi_filename']:
-    # This safely connects "maestro_midi_data/maestro-v3.0.0" + "2004/song_name.midi"
-    full_path = os.path.join(base_dir, relative_path)
-    midi_paths.append(full_path)
-
-print(f"Successfully loaded {len(midi_paths)} file paths from the CSV.")
-
-# 4. Grab a small batch to test so your RAM doesn't crash (let's start with 10 songs)
-training_batch = midi_paths[:10]
-
-# 5. Pass the LIST to your function
-x_train, y_train = create_training_dataset(training_batch)
-
-# # 6. Initialize and train!
-my_network = Model()
-
-# OPTIONAL: Try to load existing weights if you trained previously
-# my_network.load_weights()
-
-print("\nStarting training loop... (Press Ctrl+C to stop and save early)")
-my_network.train(num_epoch=1, x_train=x_train, y_train=y_train)
-
-        
+            print(f"File '{filename}' not found. Initialized with fresh weights.")
 
 
-        
+def main():
+    parser = argparse.ArgumentParser(description="Train NumPy Attention Music Generator.")
+    parser.add_argument("--epochs", type=int, default=5, help="Number of training epochs. Default: 5")
+    parser.add_argument("--lr", type=float, default=0.001, help="Adam learning rate. Default: 0.001")
+    parser.add_argument("--songs", type=int, default=10, help="Number of MIDI songs to load from dataset. Default: 10")
+    parser.add_argument("--weights", type=str, default="music_model_weights.npz", help="Weights save/load path.")
+    parser.add_argument("--resume", action="store_true", help="Resume from existing weights file if present.")
+    args = parser.parse_args()
 
+    base_dir = "maestro_midi_data/maestro-v3.0.0"
+    csv_path = os.path.join(base_dir, "maestro-v3.0.0.csv")
+
+    if not os.path.exists(csv_path):
+        print(f"Metadata file '{csv_path}' not found. Please ensure maestro dataset is downloaded.")
+        return
+
+    print("Reading CSV metadata...")
+    df = pd.read_csv(csv_path)
+
+    midi_paths = []
+    for relative_path in df['midi_filename']:
+        full_path = os.path.join(base_dir, relative_path)
+        if os.path.exists(full_path):
+            midi_paths.append(full_path)
+
+    print(f"Found {len(midi_paths)} valid file paths from CSV.")
+    training_batch = midi_paths[:args.songs]
+
+    x_train, y_train = create_training_dataset(training_batch)
+
+    my_network = Model(lr=args.lr)
+
+    if args.resume and os.path.exists(args.weights):
+        my_network.load_weights(args.weights)
+
+    my_network.train(num_epoch=args.epochs, x_train=x_train, y_train=y_train, save_path=args.weights)
+
+
+if __name__ == "__main__":
+    main()
